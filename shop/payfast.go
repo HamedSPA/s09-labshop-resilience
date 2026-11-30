@@ -53,11 +53,13 @@ func NewPayFast(base string, timeout time.Duration) *PayFast {
 // PayFast is sometimes flaky on the café wifi, so we try a few times.
 func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, card string) ChargeResult {
 	body, _ := json.Marshal(map[string]any{"order_id": orderID, "amount_cents": amountCents, "card": card})
+	idempotencyKey := newID()
 
 	result := Unavailable
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		key := newID() // PayFast requires an Idempotency-Key
-		code, err := p.post(ctx, key, body)
+		code, err := p.post(ctx, idempotencyKey, body)
+		shouldRetry := false
+
 		switch {
 		case err == nil && (code == http.StatusCreated || code == http.StatusOK):
 			return Charged
@@ -65,23 +67,67 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 			result = Declined
 		case err != nil:
 			result = Unknown
+			shouldRetry = true
+		case isRetryableStatus(code):
+			result = Unavailable
+			shouldRetry = true
 		default:
 			result = Unavailable
 		}
 
-		if attempt == maxAttempts {
+		if attempt == maxAttempts || !shouldRetry {
 			log.Printf("payfast order=%d attempt=%d result=%s next_wait=none", orderID, attempt, describe(code, err))
 			break
 		}
-		wait := time.Second
+
+		wait := fullJitterBackoff(attempt)
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
-		n, errRand := rand.Int(rand.Reader, big.NewInt(wait.Milliseconds()+1))
-		if errRand == nil {
-			wait = time.Duration(n.Int64()) * time.Millisecond
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result
+		case <-timer.C:
 		}
-		time.Sleep(wait)
 	}
 	return result
+}
+
+func isRetryableStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func fullJitterBackoff(attempt int) time.Duration {
+	capDur := 200 * time.Millisecond
+	for i := 1; i < attempt; i++ {
+		if capDur >= time.Second/2 {
+			capDur = time.Second
+			break
+		}
+		capDur *= 2
+	}
+	if capDur > time.Second {
+		capDur = time.Second
+	}
+
+	maxMs := capDur.Milliseconds()
+	if maxMs <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(maxMs+1))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64()) * time.Millisecond
 }
 
 // Find tells whether PayFast holds a successful charge for this order.
