@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -33,9 +34,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	payfastTimeout := time.Duration(envInt("PAYFAST_TIMEOUT_MS", 1500)) * time.Millisecond
 	s := &server{
 		db:      db,
-		payfast: NewPayFast(env("PAYFAST_URL", "http://localhost:9090")),
+		payfast: NewPayFast(env("PAYFAST_URL", "http://localhost:9090"), payfastTimeout),
 		events:  NewPublisher(env("AMQP_URL", "amqp://guest:guest@localhost:5672/")),
 	}
 	go s.runRelay(ctx)
@@ -63,6 +66,15 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 func env(name, def string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
+	}
+	return def
+}
+
+func envInt(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
 	}
 	return def
 }
