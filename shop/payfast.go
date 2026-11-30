@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"strconv"
@@ -26,15 +27,26 @@ const (
 	Unknown                         // the request may have reached PayFast, but no answer came back
 )
 
-const maxAttempts = 3
+const (
+	maxAttempts    = 3
+	defaultTimeout = 1500 * time.Millisecond
+)
 
 type PayFast struct {
-	base   string
-	client *http.Client
+	base    string
+	timeout time.Duration
+	client  *http.Client
 }
 
-func NewPayFast(base string) *PayFast {
-	return &PayFast{base: base, client: &http.Client{}}
+func NewPayFast(base string, timeout time.Duration) *PayFast {
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	return &PayFast{
+		base:    base,
+		timeout: timeout,
+		client:  &http.Client{Timeout: timeout},
+	}
 }
 
 // Charge charges the card for one order.
@@ -63,6 +75,10 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		}
 		wait := time.Second
 		log.Printf("payfast order=%d attempt=%d result=%s next_wait=%dms", orderID, attempt, describe(code, err), wait.Milliseconds())
+		n, errRand := rand.Int(rand.Reader, big.NewInt(wait.Milliseconds()+1))
+		if errRand == nil {
+			wait = time.Duration(n.Int64()) * time.Millisecond
+		}
 		time.Sleep(wait)
 	}
 	return result
@@ -70,7 +86,10 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 
 // Find tells whether PayFast holds a successful charge for this order.
 func (p *PayFast) Find(ctx context.Context, orderID int64) (bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base+"/v1/charges?order_id="+strconv.FormatInt(orderID, 10), nil)
+	reqCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.base+"/v1/charges?order_id="+strconv.FormatInt(orderID, 10), nil)
 	if err != nil {
 		return false, err
 	}
@@ -99,7 +118,10 @@ func (p *PayFast) Find(ctx context.Context, orderID int64) (bool, error) {
 }
 
 func (p *PayFast) post(ctx context.Context, key string, body []byte) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base+"/v1/charges", bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.base+"/v1/charges", bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
