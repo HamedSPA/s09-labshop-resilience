@@ -88,7 +88,8 @@ func (p *PayFast) Charge(ctx context.Context, orderID int64, amountCents int, ca
 		case <-ctx.Done():
 			timer.Stop()
 			return result
-		case <-timer.C:
+		case <-timer.C: 
+		
 		}
 	}
 	return result
